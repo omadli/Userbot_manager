@@ -7,13 +7,12 @@ name: Deploy
 #   Secrets:
 #     SERVER_IP          — host / IP of the target server
 #     DEPLOY_KEY         — private SSH key, public half in authorized_keys
-#     SECRET_KEY         — Django SECRET_KEY
-#     DB_ENCRYPTION_KEY  — Fernet key for session encryption
-#     API_ID             — Telegram API id
-#     API_HASH           — Telegram API hash
 #   Variables (optional, have defaults):
 #     SERVER_USER        — SSH username (default: ubuntu)
 #     SERVER_PORT        — SSH port (default: 22)
+#
+# App secrets (SECRET_KEY, DB_ENCRYPTION_KEY, API_ID, API_HASH, ...) live only in
+# the .env on the server.
 #
 # Server prerequisites:
 #   * sshd accepts keys only (PasswordAuthentication no)
@@ -40,106 +39,13 @@ jobs:
     steps:
       - name: Deploy via SSH
         uses: appleboy/ssh-action@v1.2.0
-        env:
-          SECRET_KEY: ${{ secrets.SECRET_KEY }}
-          DB_ENCRYPTION_KEY: ${{ secrets.DB_ENCRYPTION_KEY }}
-          API_ID: ${{ secrets.API_ID }}
-          API_HASH: ${{ secrets.API_HASH }}
-          GIT_REPO: https://github.com/${{ github.repository }}.git
         with:
           host: ${{ secrets.SERVER_IP }}
           username: ${{ vars.SERVER_USER || 'ubuntu' }}
           port: ${{ vars.SERVER_PORT || 22 }}
           key: ${{ secrets.DEPLOY_KEY }}
-          envs: SECRET_KEY,DB_ENCRYPTION_KEY,API_ID,API_HASH,GIT_REPO
           command_timeout: 12m
-          # `script_stop` injects a `if [ $? -ne 0 ]; exit; fi` between every
-          # line of the script — that breaks Python heredocs because the bash
-          # check ends up *inside* the heredoc and Python parses it. The
-          # `set -euo pipefail` at the top of the script gives equivalent
-          # fail-fast behavior without the injection.
-          script_stop: false
-          script: |
-            set -euo pipefail
-
-            APP_DIR="${APP_DIR:-$HOME/apps/userbot-manager}"
-
-            echo "===> [1/5] Sync code into $APP_DIR"
-            if [ ! -d "$APP_DIR/.git" ]; then
-                echo "  $APP_DIR not present yet — bootstrap clone from $GIT_REPO"
-                mkdir -p "$(dirname "$APP_DIR")"
-                git clone "$GIT_REPO" "$APP_DIR"
-            fi
-            cd "$APP_DIR"
-            git fetch --quiet origin
-            git reset --hard origin/main
-
-            # Bind-mounted dirs must be writable by the container's `app`
-            # user (UID 1000), else Django's log handler / collectstatic hit
-            # PermissionError. `staticfiles` and `media` are also bind-mounted
-            # so the host nginx can serve them directly.
-            #
-            # Fix ownership via a throwaway root container instead of host
-            # `sudo` — the SSH user is in the `docker` group but need not have
-            # passwordless sudo (which fails in the TTY-less SSH-action shell
-            # with "sudo: a terminal is required to authenticate"). The docker
-            # daemon runs as root, so chowning the bind mounts here Just Works
-            # regardless of the SSH user's UID. Idempotent and cheap.
-            mkdir -p logs staticfiles media
-            docker run --rm \
-                -v "$PWD/logs:/mnt/logs" \
-                -v "$PWD/staticfiles:/mnt/staticfiles" \
-                -v "$PWD/media:/mnt/media" \
-                busybox chown -R 1000:1000 /mnt/logs /mnt/staticfiles /mnt/media
-
-            echo "===> [2/5] Upserting secrets in .env (other keys preserved)"
-            python3 - <<'PY'
-            import os, re, pathlib
-            p = pathlib.Path('.env')
-            if not p.exists():
-                raise SystemExit(
-                    ".env not found — run `cp .env.docker.example .env` and fill "
-                    "in the non-secret values (SITE_DOMAIN, ALLOWED_HOSTS, "
-                    "POSTGRES_PASSWORD, etc.) before re-running the deploy."
-                )
-            text = p.read_text()
-            # SECRET_KEY single-quoted because python-dotenv interprets `$`
-            # in unquoted values; the others are plain alphanumerics.
-            updates = {
-                'SECRET_KEY':        f"'{os.environ['SECRET_KEY']}'",
-                'DB_ENCRYPTION_KEY': os.environ['DB_ENCRYPTION_KEY'],
-                'API_ID':            os.environ['API_ID'],
-                'API_HASH':          os.environ['API_HASH'],
-            }
-            for key, val in updates.items():
-                pat = re.compile(rf'^{re.escape(key)}=.*$', re.M)
-                if pat.search(text):
-                    text = pat.sub(f'{key}={val}', text)
-                else:
-                    text += f'\n{key}={val}\n'
-            p.write_text(text)
-            os.chmod(p, 0o600)
-            print(f"  ok — {len(updates)} keys upserted, .env perms 600")
-            PY
-
-            echo "===> [3/5] Building image"
-            docker compose build
-
-            echo "===> [4/5] Starting stack (init runs migrations + collectstatic, then web/worker come up)"
-            docker compose up -d --remove-orphans
-
-            echo "===> [5/5] Health probe"
-            for i in $(seq 1 24); do
-                sleep 5
-                if docker compose exec -T web curl -fsS http://localhost:8000/healthz > /dev/null 2>&1; then
-                    echo "  ✓ /healthz returns 200 after ${i}*5s"
-                    docker compose ps
-                    exit 0
-                fi
-                echo "  waiting for web (attempt $i/24)..."
-            done
-
-            echo "  ✗ web never reported healthy — recent logs:"
-            docker compose ps
-            docker compose logs --tail 80 init web worker
-            exit 1
+          # This key can only run /usr/local/bin/deploy-userbot-manager on the server (forced
+          # command in authorized_keys); whatever is in `script` is ignored.
+          # To change the deploy steps, edit that file on the server.
+          script: deploy
